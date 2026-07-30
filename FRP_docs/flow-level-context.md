@@ -24,9 +24,9 @@
 ```text
 一個 UE
 └── 一個 Slice / 一個 PDU Session
-    ├── QoS Flow 1 → QFI 1 / 5QI 9
-    ├── QoS Flow 2 → QFI x / 5QI 8
-    └── QoS Flow 3 → QFI y / 5QI 7
+    ├── QoS Flow 1 → QFI x / 5QI 9
+    ├── QoS Flow 2 → QFI y / 5QI 8
+    └── QoS Flow 3 → QFI z / 5QI 7
 ```
 
 因此研究定位從：
@@ -62,9 +62,7 @@ QFI = PDU Session 內部的 QoS Flow Identifier
 重點：
 
 ```text
-QFI 不是 slice ID
-TEID 也不是 slice ID
-TEID 可作為 data-plane key 反查 PDU Session context
+TEID 作為 data-plane key 反查 PDU Session context
 S-NSSAI 才是真正的 slice identity
 ```
 
@@ -85,9 +83,9 @@ S-NSSAI 才是真正的 slice identity
 例如：
 
 ```text
-TEID=2, QFI=1 → default flow / 5QI=9
-TEID=2, QFI=2 → background flow / 5QI=8
-TEID=2, QFI=3 → low-latency flow / 5QI=7
+TEID=2, QFI=x → default flow / 5QI=9
+TEID=2, QFI=y → background flow / 5QI=8
+TEID=2, QFI=z → low-latency flow / 5QI=7
 ```
 
 ---
@@ -235,9 +233,9 @@ sudo ip netns exec dn ip route add 10.60.0.0/16 via 10.200.0.1
 角色設計：
 
 ```text
-10.200.0.2/32 → Flow A
-10.200.0.3/32 → Flow B
-0.0.0.0/0     → Default Flow
+0.0.0.0/0     → Default Flow (Flow 1)
+10.200.0.3/32 → Flow 2
+10.200.0.2/32 → Flow 3
 ```
 
 環境清除:
@@ -282,9 +280,10 @@ db.getCollection("policyData.ues.flowRule").find().pretty()
 結果：
 
 ```text
-10.200.0.2/32 → qosRef=1 → precedence=64
-10.200.0.3/32 → qosRef=2 → precedence=128
-0.0.0.0/0     → qosRef=3 → precedence=255
+0.0.0.0/0     → qosRef=1 → precedence=128
+10.200.0.3/32 → qosRef=2 → precedence=64
+10.200.0.2/32 → qosRef=3 → precedence=32
+
 ```
 
 意義：
@@ -292,14 +291,6 @@ db.getCollection("policyData.ues.flowRule").find().pretty()
 ```text
 更精準的 IP filter 使用較小 precedence
 default 0.0.0.0/0 使用最大 precedence
-```
-
-目前 precedence 設定已由原本錯誤順序修正為：
-
-```text
-10.200.0.2/32 precedence 64
-10.200.0.3/32 precedence 128
-0.0.0.0/0     precedence 255
 ```
 
 ### 6.3 policyData.ues.qosFlow
@@ -313,17 +304,17 @@ db.getCollection("policyData.ues.qosFlow").find().pretty()
 結果：
 
 ```text
-qosRef=1 → 5QI=7
+qosRef=1 → 5QI=9
 qosRef=2 → 5QI=8
-qosRef=3 → 5QI=9
+qosRef=3 → 5QI=7
 ```
 
 搭配 flowRule 應理解為：
 
 ```text
-10.200.0.2/32 → qosRef=1 → 5QI=7
+0.0.0.0/0     → qosRef=1 → 5QI=9
 10.200.0.3/32 → qosRef=2 → 5QI=8
-0.0.0.0/0     → qosRef=3 → 5QI=9
+10.200.0.2/32 → qosRef=3 → 5QI=7
 ```
 
 ---
@@ -335,7 +326,7 @@ qosRef=3 → 5QI=9
 N3 是 gNB ↔ UPF 的 GTP-U user-plane，使用 UDP port 2152。
 
 ```bash
-sudo tcpdump -i enp0s8 -nn -s 0 -w n3_qfi_test.pcap udp port 2152
+sudo tcpdump -i enp0s8 -nn -s 0 -w gNB2upf_qfi.pcap udp port 2152
 ```
 
 Wireshark 展開：
@@ -352,7 +343,7 @@ GPRS Tunneling Protocol
 NGAP 是 gNB ↔ AMF 的 N2 control-plane，使用 SCTP port 38412。
 
 ```bash
-sudo tcpdump -i enp0s8 -nn -s 0 -w ngap_qos.pcap sctp port 38412
+sudo tcpdump -i enp0s8 -nn -s 0 -w gNB2amf_qos.pcap sctp port 38412
 ```
 
 Wireshark 找：
@@ -368,40 +359,19 @@ PDUSessionResourceSetupRequest
 
 ```text
 QFI 1 → 5QI 9
-QFI 4 → 5QI 8
 QFI 2 → 5QI 9
-QFI 3 → 5QI 7
+QFI 3 → 5QI 8
+QFI 4 → 5QI 7
 ```
 
 代表 control-plane 已建立多個 QoS Flow。
 
-### 7.3 NAS Authorized QoS Rules
-
-NAS 被包在 NGAP 的 `pDUSessionNAS-PDU` 中：
-
-```text
-PDUSessionResourceSetupRequest
-→ pDUSessionNAS-PDU
-→ NAS-5GS
-→ PDU Session Establishment Accept
-→ Authorized QoS rules
-→ Packet filter list
-```
-
-但目前觀察：
-
-```text
-pDUSessionNAS-PDU 顯示為 Encrypted data
-```
-
-因此無法直接從 Wireshark 查看 NAS QoS rule / packet filter。
-
-### 7.4 PFCP / N4 pcap：看 SMF → UPF PDR / QER
+### 7.3 PFCP / N4 pcap：看 SMF → UPF PDR / QER
 
 PFCP 是 SMF ↔ UPF 的 N4 control-plane，使用 UDP port 8805。
 
 ```bash
-sudo tcpdump -i any -nn -s 0 -w pfcp_n4.pcap udp port 8805
+sudo tcpdump -i any -nn -s 0 -w smf2upf_pfcp.pcap udp port 8805
 ```
 
 Wireshark 找：
@@ -545,20 +515,22 @@ UPF / gtp5g 在某個 PDR 同時套用多個 QER 時，
 
 ```text
 1. MongoDB flowRule 有設定
-   10.200.0.2/32 → qosRef=1
+   0.0.0.0/0     → qosRef=1
    10.200.0.3/32 → qosRef=2
-   0.0.0.0/0     → qosRef=3
+   10.200.0.2/32 → qosRef=3
+
+
 
 2. MongoDB qosFlow 有設定
-   qosRef=1 → 5QI=7
+   qosRef=1 → 5QI=9
    qosRef=2 → 5QI=8
-   qosRef=3 → 5QI=9
+   qosRef=3 → 5QI=7
 
 3. NGAP 有建立多個 QoS Flow
    QFI 1 → 5QI 9
-   QFI 4 → 5QI 8
    QFI 2 → 5QI 9
-   QFI 3 → 5QI 7
+   QFI 3 → 5QI 8
+   QFI 4 → 5QI 7
 
 4. PFCP PDR 有 SDF filter
    permit out ip from 10.200.0.3/32 to assigned
