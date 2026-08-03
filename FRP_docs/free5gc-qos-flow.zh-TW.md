@@ -937,9 +937,9 @@ static void set_pdr_qfi(struct pdr *pdr, struct gtp5g_dev *gtp){
 
 `set_pdr_qfi()` 在 `pdr_fill()` 裡於 `qer_set_pdr()` 之後呼叫（`genl_pdr.c:495-499`），PDR 的 **Create 與 Update 都會走這條路徑**，因此每次 Session Establishment 或 Modification 更新 PDR 的 QER 列表時，`pdr->qfi` 都會重新計算一次，不是只在建立當下算一次就固定。
 
-### 18.3 ⚠️ 待修風險點：`qer_with_rate` 沒有比照 `set_pdr_qfi()` 加上優先序
+### 18.3 `qer_with_rate` 沒有比照 `set_pdr_qfi()` 加上優先序（已修正）
 
-`gtp5g/src/genl/genl_pdr.c:501-515`：
+修正前的 `gtp5g/src/genl/genl_pdr.c`：
 
 ```c
 for (i = 0; i < pdr->qer_num; i++) {
@@ -951,9 +951,55 @@ for (i = 0; i < pdr->qer_num; i++) {
 }
 ```
 
-`pdr->qfi` 的選擇已經有「優先非 1」的邏輯，但**實際拿去做 rate policing（token bucket）的 `qer_with_rate` 完全沒有這個優先序**，只是單純「最後一個符合條件者覆蓋前面」。如果 session-AMBR QER 和 dedicated QER **都**設了 policer，最終選中哪一個做流量控制，完全取決於它們在 `pdr->qer_ids[]` 裡的**順序**（目前湊巧因為 SMF 端先 append ambrQER 後 append dedicatedQER 而讓 dedicated QER 覆蓋生效），而不是刻意選擇的結果。
+`pdr->qfi` 的選擇已經有「優先非 1」的邏輯，但**實際拿去做 rate policing（token bucket）的 `qer_with_rate` 完全沒有這個優先序**，只是單純「最後一個符合條件者覆蓋前面」。如果 session-AMBR QER 和 dedicated QER **都**設了 policer，最終選中哪一個做流量控制，完全取決於它們在 `pdr->qer_ids[]` 裡的**順序**（先前湊巧因為 SMF 端先 append ambrQER 後 append dedicatedQER 而讓 dedicated QER 覆蓋生效），而不是刻意選擇的結果。也就是說 QFI 選對了，但實際限速可能套到 session-AMBR QER。
 
-**建議**：若之後 PFCP Modification 的 QER append 順序改變（例如先送 dedicated QER 再送 AMBR QER），`qer_with_rate` 選中的物件可能反過來，QFI 選對但實際限速用錯 QER。應在這段迴圈加上跟 `set_pdr_qfi()` 一致的「優先非 session-AMBR QER」判斷，而不是依賴陣列順序的巧合。
+**修正方式**：抽出 `select_qer_with_rate()`，讓 policer 的選擇跟著 `set_pdr_qfi()` 已經決定好的 `pdr->qfi` 走：
+
+```c
+static struct qer *select_qer_with_rate(struct pdr *pdr, struct gtp5g_dev *gtp)
+{
+    struct qer *qer;
+    struct qer *fallback = NULL;
+    int i;
+
+    for (i = 0; i < pdr->qer_num; i++) {
+        qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+        if (!qer || !qer->ul_policer || !qer->dl_policer)
+            continue;
+        if (pdr->qfi && qer->qfi == pdr->qfi)   // 優先選「定義此 PDR QoS Flow」的 QER
+            return qer;
+        if (!fallback)
+            fallback = qer;                     // 否則沿用第一個帶 policer 的 QER
+    }
+
+    return fallback;
+}
+```
+
+呼叫點在 `pdr_fill()` 內，必須排在 `set_pdr_qfi()` 之後（依賴其算出的 `pdr->qfi`）：
+
+```c
+set_pdr_qfi(pdr, gtp);
+
+// set qer with bit rate to pdr structure
+rcu_assign_pointer(pdr->qer_with_rate, select_qer_with_rate(pdr, gtp));
+
+for (i = 0; i < pdr->qer_num; i++) {
+    // 此迴圈只保留 gate 聚合：任一 QER 關閉 gate 就關閉
+    ...
+}
+```
+
+修正後的行為：
+
+```text
+封包標的 QFI（pdr->qfi）與實際限速用的 QER（qer_with_rate）保證一致
+不再受 pdr->qer_ids[] 的排列順序影響
+```
+
+附帶效果：原本若 PDR 更新後已無任何帶 policer 的 QER，`qer_with_rate` 會殘留指向舊 QER；改成每次都以 `select_qer_with_rate()` 的回傳值重新賦值後，這種情況會正確地被設為 `NULL`。
+
+gate 聚合邏輯維持不變，仍需掃過**所有** QER 做 OR，因此保留原迴圈，只把 policer 選擇搬出去。
 
 ### 18.4 Downlink：`pdr->qfi` 直接寫入 GTP-U Extension Header 0x85
 
@@ -1024,9 +1070,9 @@ UPF/gtp5g 對已抵達的 N3 uplink 封包**沒有能力回頭改寫**它的 hea
 - PFCP `Create PDR` 裡 flow-specific PDR 的 `QER ID` 清單只有一個（=1）。
 - 對應查點：PCF `SetPccRuleRelatedByQosRef()` 是否把 PCC rule 關聯到 `QosDecs`；SMF `AddQoS()` / `RefQosDataID()` 是否被跳過。
 
-**代表 gtp5g 多 QER 選擇邏輯仍有風險的訊號：**
+**已修正、但仍需回歸驗證的項目：**
 
-- `qer_with_rate` 選擇邏輯（18.3 節）目前依賴 QER 陣列順序而非顯式優先序，是已知待修項目，QFI 正確不代表限速一定用對 QER。
+- `qer_with_rate` 選擇邏輯（18.3 節）原本依賴 QER 陣列順序而非顯式優先序，已改為跟隨 `pdr->qfi` 選擇對應 QER；需依第 6 項檢查點做迴歸驗證。
 - 若實際載入的 `.ko` 不是用最新原始碼重新編譯，仍會出現舊版「blindly 選第一個」行為的假性 bug。
 
 **建議的 log / 檢查點（PFCP PDR → QER 列表 → `pdr->qfi` → N3 QFI 全鏈路驗證）：**

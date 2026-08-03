@@ -346,6 +346,31 @@ static void set_pdr_qfi(struct pdr *pdr, struct gtp5g_dev *gtp){
     pdr->qfi = fallback_qfi;
 }
 
+/* A PDR may reference both the session level AMBR QER and a flow specific
+ * QER (TS 23.501 5.7.1.8), but only one of them can be used for policing.
+ * set_pdr_qfi() already picked the QoS Flow this PDR belongs to, so police
+ * it with the QER defining that QoS Flow instead of whichever QER happens
+ * to come last in qer_ids. Must be called after set_pdr_qfi().
+ */
+static struct qer *select_qer_with_rate(struct pdr *pdr, struct gtp5g_dev *gtp)
+{
+    struct qer *qer;
+    struct qer *fallback = NULL;
+    int i;
+
+    for (i = 0; i < pdr->qer_num; i++) {
+        qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+        if (!qer || !qer->ul_policer || !qer->dl_policer)
+            continue;
+        if (pdr->qfi && qer->qfi == pdr->qfi)
+            return qer;
+        if (!fallback)
+            fallback = qer;
+    }
+
+    return fallback;
+}
+
 static int set_pdr_qer_ids(struct pdr *pdr, u32 qer_id)
 {
     u32 *new_qer_ids;
@@ -499,15 +524,14 @@ static int pdr_fill(struct pdr *pdr, struct gtp5g_dev *gtp, struct genl_info *in
     set_pdr_qfi(pdr, gtp);
 
     // set qer with bit rate to pdr structure
+    rcu_assign_pointer(pdr->qer_with_rate, select_qer_with_rate(pdr, gtp));
+
     for (i = 0; i < pdr->qer_num; i++) {
         qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
-        if (qer && qer->ul_policer!= NULL && qer->dl_policer!= NULL) {
-            rcu_assign_pointer(pdr->qer_with_rate, qer);
-        }
         // close the uplink gate when one of the QERs referenced by this PDR closes the gate
         if (qer && qer->ul_dl_gate & QER_UL_GATE_CLOSE) {
             pdr->ul_dl_gate |= QER_UL_GATE_CLOSE;
-        }  
+        }
         // close the downlink gate when one of the QERs referenced by this PDR closes the gate
         if (qer && qer->ul_dl_gate & QER_DL_GATE_CLOSE) {
             pdr->ul_dl_gate |= QER_DL_GATE_CLOSE;
