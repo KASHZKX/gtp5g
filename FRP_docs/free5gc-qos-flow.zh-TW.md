@@ -730,3 +730,310 @@ QFI=0 -> skb->priority=0, skb->mark=0
 | NAS QoS | `NFs/smf/internal/context/gsm_build.go` | Authorized QoS Rules / QoS Flow Descriptions |
 | AMF N1N2 | `NFs/amf/internal/sbi/processor/n1n2message.go` | N2 SM information 轉 NGAP |
 | AMF NGAP | `NFs/amf/internal/ngap/message/build.go`、`send.go` | `PDUSessionResourceSetupRequest` |
+
+---
+
+# 深入查證：Session-level QER 與 Flow-specific QER 於 PDR/QFI 的規範與實作驗證
+
+更新日期：2026-08-03
+主題：驗證「PDR 同時掛 QER ID=1（session-AMBR）與 dedicated QER」時，N3 downlink QFI 該選誰，並確認 gtp5g 目前修正是否符合 3GPP spec 精神。
+
+---
+
+## 13. 問題緣起
+
+先前修正（見上方第 10.7、10.10 節）把 gtp5g 的 `set_pdr_qfi()` 從「PDR 內第一個 `qfi > 0` 的 QER 就採用」改成「優先採用非 1 的 dedicated QER QFI，找不到才 fallback 到 QFI=1」。
+
+這支修正是自行判斷後寫的，因此需要回頭確認：
+
+```text
+1. 3GPP TS 23.501 / TS 29.244 / TS 38.415 對 Session-level QER、
+   Flow-specific QER 與 PDR 的關聯，正式規定是什麼？
+2. PDR 同時參照 QER ID=1（session-AMBR）與非 1 的 dedicated QER 時，
+   N3 downlink QFI 到底該用哪一個？
+3. 目前 free5GC SMF 是否真的把 dedicated QER 掛到 flow-specific PDR？
+4. gtp5g kernel 目前的 set_pdr_qfi() 邏輯，是否已經修正到位？
+5. 這支修正還有沒有遺漏的風險點？
+```
+
+以下為逐項查證結果，交叉比對 3GPP spec、free5GC SMF 原始碼（Go）與 gtp5g kernel 原始碼（C）。
+
+---
+
+## 14. 名詞釐清（避免混用）
+
+| 名詞 | 存在層級 | 意義 |
+| --- | --- | --- |
+| **QER ID** | PFCP／UPF 內部 | 一條 QoS Enforcement Rule 的識別碼，只在同一個 PFCP session 內唯一。編號本身（例如 1、2、3）只反映建立順序，**不代表**它服務哪個 QoS Flow。 |
+| **QFI** | N3/N9 GTP-U | GTP-U Extension Header Type `0x85`（PDU Session Container）裡的 6-bit 欄位，UE / gNB / UPF 之間用來標示封包屬於哪個 QoS Flow。 |
+
+`QER ID=1` 只是 free5GC 實作裡「session 內第一個被 `UPF.AddQER()` 分配到的 QER」，跟它的 `QFI` 欄位是 1 還是別的值，是兩件互相獨立的事——雖然在 free5GC 的慣例裡，session-AMBR QER 的 `QFI` 欄位也剛好設成 1（沿用 default QoS Flow 的 QFI）。
+
+---
+
+## 15. 3GPP Spec 依據
+
+### 15.1 TS 23.501 §5.7.1.8（Session-AMBR enforcement）
+
+> The SMF shall provide the Session-AMBR values of the PDU Session to the UPF so that the UPF can enforce the Session-AMBR of the PDU Session **across all Non-GBR QoS Flows** of the PDU Session.
+
+### 15.2 TS 23.501 / TS 29.244（PDR-QER association 模式）
+
+> The SMF provisions QoS enforcement in UPF by creating necessary PDRs to represent SDF, QoS Flow and session and associating respective QERs **by associating the session level QER to all the PDRs defined for the session**, and associating the SDF or application QER to the PDRs associated to the SDF or application.
+>
+> The Maximum Bitrate IE may be set to the value of **Session-AMBR** — for a QER that is referenced by all the PDRs of the non-GBR QoS flows of a PDU session, or **QoS Flow MBR** — for a QER that is referenced by all the PDRs of a QoS Flow.
+
+**結論**：一個 PDR 同時參照 session-level QER 與 SDF/QoS-flow-level QER，是 spec 明文允許、甚至預期的設計，不是異常狀態。
+
+### 15.3 TS 29.244（QER 是否帶 QFI）
+
+Create/Update QER 的 IE 表裡確實有獨立的 `QFI` IE（"QoS Flow Identifier"）。但 **Create PDR 這條訊息本身沒有「這個 PDR 屬於哪個 QFI」的獨立 IE**——PDR 只能透過它參照的 QER 間接取得 QFI 資訊。
+
+這代表：**spec 並未定義「PDR 參照多個 QER 時，該用哪一個的 QFI 寫進 GTP-U」的選擇演算法**，這件事是留給 UPF 實作決定的，因為 spec 架構上原本就假設一個 PDR 對應一個 QoS Flow，session-level QER 只是「順便」也掛在上面做速率計量，不影響「這個 PDR 屬於哪個 flow」的判斷。
+
+### 15.4 TS 38.415 §5.5.3（PDU Session Container 格式）
+
+| PDU Type | 格式 |
+| --- | --- |
+| DL PDU Session Information（Type 0） | `PPP(1 bit) + RQI(1 bit) + QFI(6 bit)` |
+| UL PDU Session Information（Type 1） | `Spare(2 bit) + QFI(6 bit)` |
+
+對應 gtp5g `encap.c` 裡的 `pdu_sess_ctr.u.dl.ppp_rqi_qfi` / `pdu_sess_ctr.u.ul.spare_qfi`。
+
+---
+
+## 16. 核心結論：PDR 同時掛 QER=1 與 dedicated QER 時，N3 downlink QFI 該用誰
+
+**應採用 dedicated QER 的 QFI，不是 session-AMBR QER（QER ID=1）的 QFI=1。**
+
+理由：
+
+1. Session-AMBR QER 只是 TS 23.501 §5.7.1.8 規定「跨所有 non-GBR QoS Flow 做速率總量管控」的計量器，**不代表這個 PDR 屬於哪個 QoS Flow**。它的 `QFI=1` 只是 free5GC 的實作慣例，不是「這個 PDR 真的是 QFI=1」的宣告。
+2. QFI 的本質意義是告訴 gNB/UE「這個封包屬於哪個 QoS Flow，該套用哪組 radio QoS 參數」（TS 38.415 §5.5.3）。一個 flow-specific PDR 之所以存在，正是因為它命中了某條 dedicated SDF filter——這代表該流量**實際上屬於 dedicated 那個 QoS Flow**，dedicated QER 的 QFI 才是正確答案。
+3. PDR 在架構上被假設對應一個 QoS Flow（TS 23.501 §5.7.3），session-level QER 只是「搭便車」掛上去做 AMBR enforcement，不該反過來覆蓋這個 PDR 真正代表的 QoS Flow 身份；否則不管建多少 dedicated QER/PDR，只要它跟 QER1 掛在同一個 PDR 上，QFI 永遠被 QER1 蓋掉，dedicated 機制就完全失去意義。
+4. Spec 沒有定義多 QER 時的 QFI 選擇優先序，但「不能讓通用的 session-level QER 蓋掉 SDF-specific QER 所代表的 flow 身份」是這個機制設計上唯一自洽的解讀。
+
+**因此本次自行判斷加入的「優先選非 1 的 dedicated QER QFI，找不到才 fallback 到 QFI=1」邏輯，方向正確、符合 spec 精神。**
+
+---
+
+## 17. free5GC SMF 端程式碼驗證（Go，已對照原始碼逐行確認）
+
+### 17.1 `PDR.QER` 是 slice，天生支援多 QER
+
+```go
+// free5gc/NFs/smf/internal/context/pfcp_rules.go:21-33
+type PDR struct {
+    ...
+    QER []*QER
+}
+```
+
+### 17.2 `ActivateTunnelAndPDR()` — session AMBR QER 對所有 non-GBR PDR 無條件掛上
+
+`free5gc/NFs/smf/internal/context/datapath.go:591-662`：
+
+```go
+for curDataPathNode := firstDPNode; ...; ... {
+    var defaultQER *QER
+    var ambrQER *QER
+    // (A) 不在 IsDefaultPath 判斷內 —— 每條 data path 都跑
+    if qerId, ok := smContext.AMBRQerMap[currentUUID]; !ok {
+        newQER.QFI.QFI = sessionRule.DefQosQFI   // = 1
+        ambrQER = newQER
+    } ...
+
+    // (B) 只有 default path 才建立 default QoS Flow 的 QER
+    if dataPath.IsDefaultPath {
+        newQER.QFI.QFI = sessionRule.DefQosQFI
+        defaultQER = newQER
+    }
+    ...
+    if defaultQER != nil { ULPDR.QER = append(ULPDR.QER, defaultQER); DLPDR.QER = append(...) }
+    if ambrQER != nil && !dataPath.GBRFlow { ULPDR.QER = append(ULPDR.QER, ambrQER); DLPDR.QER = append(...) }
+}
+```
+
+`AMBRQerMap`（`sm_context.go:198`）是 per-UPF 快取，session-level QER 在同一個 UPF 上只建立一次，之後每條 data path（不論 default 或 flow-specific）都複用同一個 QER 物件。因為它是 session 內第一個被分配的 QER，自然拿到 **QER ID=1**。
+
+### 17.3 `CreatePccRuleDataPath()` → `AddQoS()` — dedicated QER 確實有被 append 進同一個 PDR
+
+`free5gc/NFs/smf/internal/context/sm_context.go:712-715`：
+```go
+if pccRule.RefQosDataID() != "" {
+    pccRule.Datapath.AddQoS(c, pccRule.QFI, qosData)
+    c.AddQosFlow(pccRule.QFI, qosData)
+}
+```
+
+`free5gc/NFs/smf/internal/context/datapath.go:1437-1444`（`AddQoS()` 內部）：
+```go
+if qer != nil {
+    node.UpLinkTunnel.PDR.QER = append(node.UpLinkTunnel.PDR.QER, qer)
+    node.DownLinkTunnel.PDR.QER = append(node.DownLinkTunnel.PDR.QER, qer)
+}
+```
+
+確認 flow-specific PDR 的 `PDR.QER` slice 內容順序是 `[ambrQER, dedicatedQER]`（session AMBR 先掛，dedicated 後掛）。
+
+### 17.4 `build.go` — 確認多個 QER ID 真的被送進同一個 PFCP CreatePDR
+
+```go
+// pdrToCreatePDR() free5gc/NFs/smf/internal/pfcp/message/build.go:99
+createPDR.QERID = append(createPDR.QERID, &pfcpType.QERID{QERID: qer.QERID})
+
+// qerToCreateQER() build.go:177
+createQER.QoSFlowIdentifier = &qer.QFI
+```
+
+→ SMF **確實**把 dedicated QER 附加到 flow-specific PDR，並透過 PFCP 送出多個 `QER ID` IE，每個各自帶獨立的 `QoSFlowIdentifier`。此段沒有問題。
+
+---
+
+## 18. gtp5g kernel 端程式碼驗證（C，已對照原始碼逐行確認）
+
+### 18.1 `struct pdr`（`gtp5g/include/pdr.h:62-101`）
+
+```c
+struct pdr {
+    ...
+    u32 *qer_ids;      // 陣列，保存 PDR 參照的「所有」 QER ID
+    u32 qer_num;
+    u8  qfi;           // 最終選出、要寫進 GTP-U 的 QFI
+    struct qer __rcu *qer_with_rate;  // 另一個獨立欄位，選來做 rate policing 用
+    ...
+};
+```
+
+kernel 端完整保留 PDR 參照的**所有** QER ID，不只第一個。
+
+### 18.2 `set_pdr_qfi()` 目前版本（commit `0bf9209 feat(FL): Downlink QER Selecting`）
+
+`gtp5g/src/genl/genl_pdr.c:329-347`：
+
+```c
+static void set_pdr_qfi(struct pdr *pdr, struct gtp5g_dev *gtp){
+    int i;
+    struct qer *qer;
+    u8 fallback_qfi = 0;
+
+    // TS 38.415 QFI range {0..2^6-1}
+    for (i = 0; i < pdr->qer_num; i++) {
+        qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+        if (qer && qer->qfi > 0) {
+            if (!fallback_qfi)
+                fallback_qfi = qer->qfi;
+            if (qer->qfi != 1) {
+                pdr->qfi = qer->qfi;   // 優先採用「非 1」的 QFI（dedicated QER）
+                return;
+            }
+        }
+    }
+    pdr->qfi = fallback_qfi;          // 找不到 dedicated QFI 才 fallback 到 QFI=1
+}
+```
+
+這支修正把舊版「找到第一個 `qfi > 0` 就 `break`」的邏輯，改成「優先選 `qfi != 1`，找不到才 fallback」，**已經落地在目前的原始碼裡**，並且經第 16 節查證，方向符合 spec 精神。
+
+`set_pdr_qfi()` 在 `pdr_fill()` 裡於 `qer_set_pdr()` 之後呼叫（`genl_pdr.c:495-499`），PDR 的 **Create 與 Update 都會走這條路徑**，因此每次 Session Establishment 或 Modification 更新 PDR 的 QER 列表時，`pdr->qfi` 都會重新計算一次，不是只在建立當下算一次就固定。
+
+### 18.3 ⚠️ 待修風險點：`qer_with_rate` 沒有比照 `set_pdr_qfi()` 加上優先序
+
+`gtp5g/src/genl/genl_pdr.c:501-515`：
+
+```c
+for (i = 0; i < pdr->qer_num; i++) {
+    qer = find_qer_by_id(gtp, pdr->seid, pdr->qer_ids[i]);
+    if (qer && qer->ul_policer != NULL && qer->dl_policer != NULL) {
+        rcu_assign_pointer(pdr->qer_with_rate, qer);   // 沒有 break！最後一個符合條件的會覆蓋前面的
+    }
+    ...
+}
+```
+
+`pdr->qfi` 的選擇已經有「優先非 1」的邏輯，但**實際拿去做 rate policing（token bucket）的 `qer_with_rate` 完全沒有這個優先序**，只是單純「最後一個符合條件者覆蓋前面」。如果 session-AMBR QER 和 dedicated QER **都**設了 policer，最終選中哪一個做流量控制，完全取決於它們在 `pdr->qer_ids[]` 裡的**順序**（目前湊巧因為 SMF 端先 append ambrQER 後 append dedicatedQER 而讓 dedicated QER 覆蓋生效），而不是刻意選擇的結果。
+
+**建議**：若之後 PFCP Modification 的 QER append 順序改變（例如先送 dedicated QER 再送 AMBR QER），`qer_with_rate` 選中的物件可能反過來，QFI 選對但實際限速用錯 QER。應在這段迴圈加上跟 `set_pdr_qfi()` 一致的「優先非 session-AMBR QER」判斷，而不是依賴陣列順序的巧合。
+
+### 18.4 Downlink：`pdr->qfi` 直接寫入 GTP-U Extension Header 0x85
+
+`gtp5g/src/gtpu/encap.c:1084-1120`（`gtp5g_fwd_skb_ipv4()`）：
+```c
+gtp5g_set_pktinfo_ipv4(pktinfo, pdr->sk, iph, hdr_creation,
+        pdr->qfi,     // 直接用 PDR 上算好的 qfi
+        pdu_type, far->seq_number, rt, &fl4, dev);
+...
+gtp5g_push_header(skb, pktinfo);
+gtp5g_apply_skb_label(skb, pdr->qfi);
+```
+
+`gtp5g/src/gtpu/pktinfo.c:275-325`（`gtp5g_push_header()`，實際寫入 extension header）：
+```c
+pktinfo->qfi = qfi;
+...
+if (pktinfo->qfi > 0) {
+    ext_pdu_sess->pdu_sess_ctr.type_spare = PDU_SESSION_INFO_TYPE0;   // DL
+    ext_pdu_sess->pdu_sess_ctr.u.dl.ppp_rqi_qfi = pktinfo->qfi;       // TS 38.415 §5.5.3 欄位
+}
+```
+
+只要命中的 downlink PDR 的 `pdr->qfi` 是 dedicated 值（例如 2/3/4），封包上的 QFI 就會是 2/3/4，不會被 session-AMBR QER 蓋掉——前提是實際載入 kernel 的 `.ko` 是用這份已修正的原始碼重新編譯過的。
+
+### 18.5 Uplink：N3 header 由 gNB 決定，UPF 只能「補標」skb metadata
+
+`gtp5g/src/gtpu/encap.c:344-395`（`gtp1u_udp_encap_recv()`）：先解析進來的 N3 uplink 封包**自己攜帶**的 PDU Session Container，取出 `qfi`（UE/gNB 寫的值，此時還沒查到 PDR）：
+```c
+case GTPV1_NEXT_EXT_HDR_TYPE_85:
+    qfi = gtp5g_pdu_session_qfi(etype85);
+...
+pdr = pdr_find_by_gtp1u(gtp, skb, hdrlen, teid, gtp_type);   // 查 PDR 靠 TEID + SDF filter，不靠這個 qfi
+rt = gtp5g_rx(pdr, skb, hdrlen, gtp->role, teid, qfi);
+```
+
+`gtp5g/src/gtpu/encap.c:988`（`gtp5g_fwd_skb_encap()`，uplink 解封裝後的內部標記）：
+```c
+gtp5g_apply_skb_label(skb, pdr->qfi ? pdr->qfi : qfi);
+```
+
+UPF/gtp5g 對已抵達的 N3 uplink 封包**沒有能力回頭改寫**它的 header bytes（那個 header 早已由 gNB 序列化並經網路送達）。能改寫的只有**解封裝後**的 `skb->mark`/`skb->priority`（給 Linux TC 用），用的是命中的 Access PDR 的 `pdr->qfi`。這正是筆記中「N3 uplink pcap QFI=1，但 `skb->mark`=2/3/4」現象的成因，屬合理的架構限制，不是 bug。要讓 N3 uplink header 本身也出現非 1 QFI，必須改 UE/gNB 側的 uplink QoS 分類（NAS QoS rules / packet filter），不在 UPF/gtp5g 控制範圍內。
+
+---
+
+## 19. Wireshark 欄位對照
+
+| 協定 | 欄位 | Wireshark filter |
+| --- | --- | --- |
+| PFCP | QER ID | `pfcp.qer_id` |
+| PFCP | QER 內的 QFI IE | `pfcp.qfi_value` |
+| GTP-U Ext Header 0x85 | PDU Type | `gtp.ext_hdr.pdu_ses_con.pdu_type` |
+| GTP-U Ext Header 0x85 | QoS Flow Identifier | `gtp.ext_hdr.pdu_ses_con.qos_flow_id` |
+
+---
+
+## 20. 最終判斷總結
+
+**符合規範的正常行為：**
+
+- 每個 flow-specific PDR 同時掛 `QER ID=1`（session-AMBR）與 dedicated QER ID —— 完全符合 TS 23.501 §5.7.1.8 / TS 29.244。
+- Uplink N3 header 顯示 QFI=1、但 `skb->mark` 是 2/3/4 —— 屬架構限制，非 bug。
+- `set_pdr_qfi()` 優先選非 1 的 dedicated QER QFI，找不到才 fallback 到 QFI=1 —— **符合 spec 精神，判定為正確修正**。
+
+**代表 SMF 沒建立 dedicated QER 的訊號（日後排查用）：**
+
+- PFCP `Create QER` 訊息裡除了 QER ID=1 之外沒有其他非 1 QFI 的 QER。
+- PFCP `Create PDR` 裡 flow-specific PDR 的 `QER ID` 清單只有一個（=1）。
+- 對應查點：PCF `SetPccRuleRelatedByQosRef()` 是否把 PCC rule 關聯到 `QosDecs`；SMF `AddQoS()` / `RefQosDataID()` 是否被跳過。
+
+**代表 gtp5g 多 QER 選擇邏輯仍有風險的訊號：**
+
+- `qer_with_rate` 選擇邏輯（18.3 節）目前依賴 QER 陣列順序而非顯式優先序，是已知待修項目，QFI 正確不代表限速一定用對 QER。
+- 若實際載入的 `.ko` 不是用最新原始碼重新編譯，仍會出現舊版「blindly 選第一個」行為的假性 bug。
+
+**建議的 log / 檢查點（PFCP PDR → QER 列表 → `pdr->qfi` → N3 QFI 全鏈路驗證）：**
+
+1. **PFCP 送出前（SMF）**：log 每個 `CreatePDR.QERID` 清單與每個 `CreateQER.QoSFlowIdentifier`，確認 dedicated QER 真的送出且 QFI≠1。
+2. **gtp5g `pdr_fill()` 之後**：在 `set_pdr_qfi()` 回傳處加一行 debug log 印出 `pdr->id, pdr->qer_num, pdr->qer_ids[], pdr->qfi`，確認 kernel 真的收到多個 QER ID 且選出非 1 值（此段先前已在 `4a8abcd feat: remove skb->priority and printk` 移除，驗證時建議暫時加回）。
+3. **`gtp5g_fwd_skb_ipv4()` 呼叫 `gtp5g_push_header()` 前**：確認傳入的 `pdr->qfi` 與上一步一致。
+4. **N3 pcap**：用 `gtp.ext_hdr.pdu_ses_con.qos_flow_id` 過濾，逐流量比對是否等於第 2 步印出的值。
+5. **模組版本檢查**：`modinfo gtp5g.ko` 或比對 `insmod` 用的 `.ko` 檔案時間戳，確認跟目前原始碼的 commit hash 一致，避免「改了程式碼但沒重新編譯/載入」造成的假性 bug 判斷。
+6. **`qer_with_rate` 迴歸測試**：故意調換 PFCP Modification 送出 QER 的順序（先 dedicated 後 AMBR），確認限速行為是否仍正確，驗證 18.3 節風險是否已修復。
