@@ -60,32 +60,24 @@ static u8 gtp5g_pdu_session_qfi(const ext_pdu_sess_ctr_t *pdu_sess)
     }
 }
 
-static void gtp5g_skb_label(u8 qfi, u32 *priority, u32 *mark)
+static void gtp5g_skb_label(u8 qfi, u32 *mark)
 {
     if (!qfi) {
-        *priority = 0;
         *mark = 0;
         return;
     }
 
-    *priority = qfi;
     *mark = qfi;
 }
 
 static void gtp5g_apply_skb_label(struct sk_buff *skb, u8 qfi)
 {
-    u32 priority;
     u32 mark;
 
-    gtp5g_skb_label(qfi, &priority, &mark);
-
-    skb->priority = priority;
+    gtp5g_skb_label(qfi, &mark);
     skb->mark = mark;
 
-    printk(KERN_INFO "gtp5g: qfi=%u priority=%u mark=0x%x ",
-        qfi, priority, mark);
-    // printk(KERN_INFO "after:  skb->priority=%u skb->mark=0x%x\n",
-    //     skb->priority, skb->mark);
+    // printk(KERN_INFO "gtp5g: qfi=%u priority=%u mark=0x%x ", qfi, priority, mark);
 }
 
 /* When gtp5g newlink, establish the udp tunnel used in N3 interface */
@@ -1124,14 +1116,9 @@ static int gtp5g_fwd_skb_ipv4(struct sk_buff *skb,
         volume = volume_mbqe;
     }
 
-    // gtp5g_apply_skb_label(skb, pdr->qfi);
     gtp5g_push_header(skb, pktinfo);
     gtp5g_apply_skb_label(skb, pdr->qfi);
-    printk(KERN_INFO
-        "src=%pI4 dst=%pI4 pdr_id=%u\n",
-        &iph->saddr,
-        &iph->daddr,
-        pdr->id);
+    // printk(KERN_INFO "src=%pI4 dst=%pI4 pdr_id=%u\n", &iph->saddr, &iph->daddr, pdr->id);
 
     if (pdr->urr_num != 0) {
         if (update_urr_counter_and_send_report(pdr, far, volume, volume_mbqe) < 0)
